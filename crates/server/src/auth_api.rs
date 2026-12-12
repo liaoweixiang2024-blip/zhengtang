@@ -48,8 +48,9 @@ pub fn router() -> Router<Arc<AppState>> {
             "/api/admin/logo",
             post(upload_logo).delete(remove_logo).layer(axum::extract::DefaultBodyLimit::max(1024 * 1536)),
         )
-        // 在线更新（探测最新版 / 下载校验替换并热切换）
+        // 在线更新（探测最新版 / 触发更新 / 轮询进度与结果）
         .route("/api/admin/update/check", get(update_check))
+        .route("/api/admin/update/status", get(update_status))
         .route("/api/admin/update/run", post(update_run))
         // 告警
         .route("/api/alerts/events", get(alert_events))
@@ -190,12 +191,34 @@ async fn update_check(State(state): State<Arc<AppState>>, jar: CookieJar) -> axu
         .into_response()
 }
 
+/// 更新状态（不触网，即时返回）：前端点击更新后轮询本接口展示进度与结果。
+async fn update_status(State(state): State<Arc<AppState>>, jar: CookieJar) -> axum::response::Response {
+    if let Err(e) = require_admin(&state, &jar) {
+        return e;
+    }
+    let st = crate::update::status();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "current": env!("CARGO_PKG_VERSION"),
+            "target": crate::update::build_target(),
+            "base": crate::update::update_base(&state),
+            "updating": st.updating,
+            "version": st.version,
+            "stage": st.stage,
+            "last": st.last,
+        })),
+    )
+        .into_response()
+}
+
 #[derive(Deserialize)]
 struct UpdateRunBody {
     version: String,
 }
 
-/// 执行更新：下载 → sha256 校验 → 解包暂存 → 响应写回后延时 exec 热切换。
+/// 触发更新：校验后交给后台任务（下载 → sha256 校验 → exec 热切换），立即返回。
+/// 下载不挂在请求上——关页面/反代读超时不会中断更新，也不会留下卡死的更新锁。
 /// 版本号必须显式（镜像 latest 缓存不可信）。
 async fn update_run(
     State(state): State<Arc<AppState>>,
@@ -205,30 +228,15 @@ async fn update_run(
     if let Err(e) = require_admin(&state, &jar) {
         return e;
     }
-    if crate::update::UPDATING
-        .swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
-        return err(StatusCode::CONFLICT, "已有一次更新在进行中");
+    match crate::update::start(&state, body.version.trim()) {
+        Ok(()) => {}
+        Err(crate::update::StartError::Busy) => return err(StatusCode::CONFLICT, "已有一次更新在进行中"),
+        Err(crate::update::StartError::Invalid(e)) => return err(StatusCode::BAD_REQUEST, &e),
     }
-    let staged = match crate::update::download(&state, &body.version).await {
-        Ok(p) => p,
-        Err(e) => {
-            crate::update::UPDATING.store(false, std::sync::atomic::Ordering::Relaxed);
-            return err(StatusCode::BAD_GATEWAY, &e);
-        }
-    };
-    tracing::info!(version = %body.version, "在线更新包就绪，1.5s 后热切换");
-    // 先让本函数把 200 响应写回连接，再在后台 exec 替换进程镜像
-    tokio::task::spawn_blocking(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        if let Err(e) = crate::update::replace_and_exec(&staged) {
-            tracing::error!(%e, "热切换失败（旧二进制继续运行，未损坏）");
-            crate::update::UPDATING.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
+    tracing::info!(version = %body.version, "在线更新已触发，后台下载中");
     (
         StatusCode::OK,
-        Json(json!({ "ok": true, "version": body.version, "note": "热切换中，几秒内服务恢复" })),
+        Json(json!({ "ok": true, "version": body.version.trim(), "note": "后台下载中，离开本页不会中断" })),
     )
         .into_response()
 }
@@ -270,6 +278,8 @@ fn err(status: StatusCode, msg: &str) -> axum::response::Response {
 struct SetupBody {
     username: String,
     password: String,
+    #[serde(default)]
+    remember: bool,
 }
 
 async fn setup(
@@ -307,13 +317,13 @@ async fn setup(
                 |r| r.get(0),
             )?;
             auth::audit(c, Some(uid), "setup", &format!("创建管理员 {uid}"), &ip);
-            auth::create_session(c, uid, &ip)
+            auth::create_session(c, uid, &ip, body.remember)
         })
         .expect("初始化失败");
     (
         StatusCode::OK,
         [
-            ("set-cookie", auth::session_cookie(&token, true)),
+            ("set-cookie", auth::session_cookie(&token, true, body.remember)),
         ],
         Json(json!({ "ok": true, "role": "admin" })),
     )
@@ -327,6 +337,9 @@ struct LoginBody {
     username: String,
     password: String,
     totp: Option<String>,
+    /// 勾选「记住登录」：30 天持久会话；否则关浏览器即失效
+    #[serde(default)]
+    remember: bool,
 }
 
 async fn login(
@@ -390,12 +403,12 @@ async fn login(
         .store
         .with(|c| {
             auth::audit(c, Some(uid), "login", "登录成功", &ip);
-            auth::create_session(c, uid, &ip)
+            auth::create_session(c, uid, &ip, body.remember)
         })
         .expect("创建会话失败");
     (
         StatusCode::OK,
-        [("set-cookie", auth::session_cookie(&token, true))],
+        [("set-cookie", auth::session_cookie(&token, true, body.remember))],
         Json(json!({ "ok": true, "role": role })),
     )
         .into_response()

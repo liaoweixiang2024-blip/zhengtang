@@ -935,43 +935,136 @@ function SettingsTab() {
 
 // ---------- 关于（版本 + 在线更新 + 更新源） ----------
 
+type UpdateStatus = {
+  current: string
+  base: string
+  updating: boolean
+  version: string | null
+  stage: string | null
+  last: { version: string; error: string } | null
+}
+
 function UpdateTab() {
-  const [info, setInfo] = useState<{ current: string; latest: string | null; target: string | null; base: string } | null>(null)
+  const [info, setInfo] = useState<UpdateStatus | null>(null)
+  // undefined = 还没探测完（国内直连 GitHub 探测要等到超时才有结论）
+  const [latest, setLatest] = useState<string | null | undefined>(undefined)
   const [version, setVersion] = useState('')
   const [checking, setChecking] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [stage, setStage] = useState('')
+  // 等待超时后任务仍在服务端后台进行
+  const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [done, setDone] = useState(false)
   // 更新源（原在站点设置；GitHub 直连不稳的国内环境在这里改镜像前缀）
   const [updateBase, setUpdateBase] = useState('')
   const [baseSaved, setBaseSaved] = useState(false)
+  const poll = useRef<ReturnType<typeof setInterval> | null>(null)
+  // 每次 watch 一个代次：过期的异步调用（被新一轮 watch 或卸载取代）自行退出，不动共享定时器
+  const watchId = useRef(0)
 
+  const stopPolling = useCallback(() => {
+    watchId.current++
+    if (poll.current) clearInterval(poll.current)
+    poll.current = null
+  }, [])
+  useEffect(() => stopPolling, [stopPolling])
+
+  const fetchStatus = useCallback(async (): Promise<UpdateStatus | null> => {
+    try {
+      const r = await fetch('/api/admin/update/status')
+      return r.ok ? r.json() : null
+    } catch {
+      return null // 热切换瞬间断连，下一轮再试
+    }
+  }, [])
+
+  // 更新在服务端后台任务里进行（关页面/反代超时都不会中断），本页只轮询进度与结果
+  const watch = useCallback(
+    async (target: string) => {
+      stopPolling()
+      const id = watchId.current
+      setBusy(true)
+      setPending(false)
+      setDone(false)
+      setError('')
+      setStage('')
+      // 服务端各源最坏合计约 4 分钟；超过后只是不再等待，任务仍在后台继续
+      const giveUpAt = Date.now() + 6 * 60 * 1000
+      let finished = false
+      const tick = async () => {
+        const s = await fetchStatus()
+        if (watchId.current !== id) return
+        if (!s) return
+        setInfo(s)
+        if (s.updating) {
+          setStage(s.stage ?? '')
+          if (Date.now() > giveUpAt) {
+            stopPolling()
+            setBusy(false)
+            setPending(true)
+          }
+          return
+        }
+        finished = true
+        stopPolling()
+        setBusy(false)
+        const failed = s.last?.version === target ? s.last.error : ''
+        if (failed) setError(failed)
+        else if (s.current === target.replace(/^v/, '')) {
+          setDone(true)
+          // 前端资源随二进制一起换了，稍候自动整页刷新
+          setTimeout(() => location.reload(), 1500)
+        } else {
+          setError('更新未完成（服务在更新中途被重启），请重试')
+        }
+      }
+      await tick()
+      if (finished || watchId.current !== id) return
+      poll.current = setInterval(tick, 2000)
+    },
+    [fetchStatus, stopPolling],
+  )
+
+  // 探测最新版本：只影响"最新版本"展示，探测不到仍可手动输入版本号更新
   const check = useCallback(async () => {
     setChecking(true)
-    setError('')
-    const res = await fetch('/api/admin/update/check')
-    const d = await res.json().catch(() => ({}))
-    setChecking(false)
-    if (!res.ok) {
-      setError(d.error ?? '检查失败')
-      return
+    try {
+      const res = await fetch('/api/admin/update/check')
+      const d = await res.json().catch(() => ({}))
+      setLatest(res.ok ? (d.latest ?? null) : null)
+      if (!res.ok) setError(d.error ?? '检查失败')
+      // 用户没手填时自动带上最新版本号
+      setVersion((v) => (v.trim() ? v : (d.latest ?? v)))
+    } catch {
+      setLatest(null)
+    } finally {
+      setChecking(false)
     }
-    setInfo(d)
-    if (d.latest) setVersion(d.latest)
   }, [])
-  useEffect(() => { check() }, [check])
-  // check 顺带带回当前 update_base，填进输入框
+
+  useEffect(() => {
+    // 当前版本/更新源即时可得，不必等最新版本探测
+    fetchStatus().then((s) => {
+      setInfo(s)
+      // 上次离开时更新还在进行：回来自动接上进度
+      if (s?.updating && s.version) watch(s.version)
+    })
+    check()
+  }, [fetchStatus, watch, check])
+  // 状态接口顺带带回当前 update_base，填进输入框
   useEffect(() => {
     if (info?.base) setUpdateBase(info.base)
   }, [info?.base])
 
   const saveBase = async () => {
     const v = updateBase.trim()
-    if (v && !v.startsWith('https://') && !v.startsWith('http://')) {
-      setError('更新源必须以 http(s):// 开头')
+    if (v && !v.startsWith('https://')) {
+      setError('更新源必须以 https:// 开头')
       return
     }
     setError('')
+    setUpdateBase(v)
     const res = await fetch('/api/admin/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -984,46 +1077,39 @@ function UpdateTab() {
     }
     setBaseSaved(true)
     setTimeout(() => setBaseSaved(false), 2000)
+    fetchStatus().then(setInfo)
     check()
   }
 
   const run = async () => {
-    setBusy(true)
+    const target = version.trim()
+    if (!target) return
     setError('')
     setDone(false)
-    const res = await fetch('/api/admin/update/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ version }),
-    })
-    const d = await res.json().catch(() => ({}))
-    if (!res.ok) {
-      setBusy(false)
-      setError(d.error ?? '更新失败')
-      return
-    }
-    // 热切换中（exec 替换进程镜像，连接闪断属预期）：轮询直到版本号变化
-    const want = version.replace(/^v/, '')
-    const poll = setInterval(async () => {
-      try {
-        const r = await fetch('/api/status')
-        if (!r.ok) return
-        const s = await r.json()
-        if (s.version === want) {
-          clearInterval(poll)
-          setBusy(false)
-          setDone(true)
-          // 前端资源随二进制一起换了，稍候自动整页刷新
-          setTimeout(() => location.reload(), 1500)
-        }
-      } catch {
-        /* 热切换瞬间断连，继续轮询 */
+    let ok = false
+    let reason = '网络错误，请稍后重试'
+    try {
+      const res = await fetch('/api/admin/update/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ version: target }),
+      })
+      ok = res.ok
+      if (!ok) {
+        const d = await res.json().catch(() => ({}))
+        reason = d.error ?? `更新失败（HTTP ${res.status}）`
       }
-    }, 3000)
-    setTimeout(() => clearInterval(poll), 180000)
+    } catch {
+      /* 请求没发出去或被中断：下面按服务端实际状态判断 */
+    }
+    if (ok) return watch(target)
+    // 请求没成功也可能是反代超时/闪断，或已有另一版本在更新：服务端在跑就接上进度
+    const s = await fetchStatus()
+    if (s?.updating && s.version) return watch(s.version)
+    setError(reason)
   }
 
-  const hasNew = info?.latest && `v${info.current}` !== info.latest
+  const hasNew = !!latest && !!info && `v${info.current}` !== latest
   return (
     <Card className="py-4">
       <CardHeader><CardTitle className="text-base">关于</CardTitle></CardHeader>
@@ -1036,15 +1122,15 @@ function UpdateTab() {
           <div className="rounded-lg border border-border p-3">
             <div className="text-xs text-muted-foreground">最新版本</div>
             <div className="tnum mt-1 font-medium">
-              {checking ? '检查中…' : info ? (info.latest ?? '探测不到') : '…'}
+              {checking ? '检查中…' : latest === undefined ? '…' : (latest ?? '探测不到')}
             </div>
           </div>
         </div>
 
         {hasNew && (
-          <p className="text-sm text-emerald-600">有新版本 {info.latest} 可用</p>
+          <p className="text-sm text-emerald-600">有新版本 {latest} 可用</p>
         )}
-        {info && !info.latest && (
+        {latest === null && (
           <p className="text-xs text-muted-foreground">
             探测不到最新版本（更新源直回了下载内容或超时）——不影响更新，
             在下方输入要更新到的版本号即可（如 v0.2.3）
@@ -1066,12 +1152,18 @@ function UpdateTab() {
 
         {/* 按钮恒在（busy 时转"更新中…"），状态文字换到旁边——高度恒定不跳动 */}
         <div className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1">
-          <Button type="button" onClick={run} disabled={!version || checking || busy}>
+          {/* 不被"检查中"锁住：最新版探测在国内可能要等到超时（约 20s）才有结论 */}
+          <Button type="button" onClick={run} disabled={!version || busy}>
             {busy ? '更新中…' : `更新到 ${version || '指定版本'}`}
           </Button>
           {busy && (
             <span className="text-sm text-muted-foreground">
-              下载校验后自动热切换，服务中断几秒，完成后本页自动刷新
+              {stage || '正在启动…'}；下载校验后自动热切换，完成后本页自动刷新（可离开本页）
+            </span>
+          )}
+          {pending && !busy && (
+            <span className="text-sm text-muted-foreground">
+              更新仍在后台进行（{stage || '进行中'}），稍后回到本页会自动继续显示进度
             </span>
           )}
           {done && !busy && <span className="text-sm text-emerald-600">✓ 已更新到 {version}，正在刷新…</span>}
@@ -1088,7 +1180,7 @@ function UpdateTab() {
             <Input
               value={updateBase}
               onChange={(e) => setUpdateBase(e.target.value)}
-              placeholder="留空 = GitHub 官方 releases"
+              placeholder="留空 = 官方源，失败自动切镜像"
               className="min-w-0"
             />
             <Button type="button" variant="outline" onClick={saveBase}>
@@ -1096,8 +1188,8 @@ function UpdateTab() {
             </Button>
           </div>
           <p className="text-xs text-muted-foreground">
-            在线更新的下载地址。GitHub 直连不稳时可填镜像前缀，如
-            https://ghfast.top/https://github.com/liaoweixiang2024-blip/zhengtang/releases
+            在线更新的下载地址。留空 = 先走 GitHub 官方源，失败自动切换国内镜像；填写后只走该源。
+            可填镜像前缀，如 https://gh-proxy.com/https://github.com/liaoweixiang2024-blip/zhengtang/releases
           </p>
         </div>
       </CardContent>

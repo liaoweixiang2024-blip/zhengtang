@@ -10,6 +10,8 @@ export function Login({ setupNeeded, siteName, onDone }: { setupNeeded: boolean;
   const [password, setPassword] = useState('')
   const [totp, setTotp] = useState('')
   const [totpRequired, setTotpRequired] = useState(false)
+  // 记住登录：30 天持久会话；不勾选则关浏览器即失效
+  const [remember, setRemember] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -22,7 +24,11 @@ export function Login({ setupNeeded, siteName, onDone }: { setupNeeded: boolean;
       const res = await fetch(setupNeeded ? '/api/setup' : '/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(setupNeeded ? { username, password } : { username, password, totp: totp || undefined }),
+        body: JSON.stringify(
+          setupNeeded
+            ? { username, password, remember }
+            : { username, password, totp: totp || undefined, remember },
+        ),
       })
       const d = await res.json()
       if (res.ok) {
@@ -62,6 +68,16 @@ export function Login({ setupNeeded, siteName, onDone }: { setupNeeded: boolean;
               <Input id="totp" inputMode="numeric" maxLength={6} value={totp} onChange={(e) => setTotp(e.target.value)} placeholder="6 位验证码" autoFocus />
             </div>
           )}
+          <Label htmlFor="remember" className="cursor-pointer justify-start font-normal">
+            <input
+              id="remember"
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+              className="h-4 w-4 accent-primary"
+            />
+            记住登录（30 天）
+          </Label>
           <p className="min-h-5 text-sm text-destructive">{error}</p>
           <Button type="submit" className="w-full" disabled={busy}>
             {busy ? '请稍候…' : setupNeeded ? '创建管理员并登录' : '登录'}

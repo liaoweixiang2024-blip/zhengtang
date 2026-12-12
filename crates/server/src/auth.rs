@@ -13,7 +13,11 @@ use crate::state::AppState;
 use crate::store::unix_now;
 
 pub const SESSION_COOKIE: &str = "zt_session";
-const SESSION_TTL_SECS: i64 = 7 * 86400;
+/// 未勾选「记住登录」的服务端有效期。Cookie 不带 Max-Age（关浏览器即失效），
+/// 这里的期限只为兜底——浏览器"恢复会话"功能会让会话 Cookie 复活
+const SESSION_TTL_SECS: i64 = 24 * 3600;
+/// 勾选「记住登录」：30 天
+const REMEMBER_TTL_SECS: i64 = 30 * 86400;
 
 #[derive(Debug, Clone)]
 pub struct AuthedUser {
@@ -49,11 +53,12 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
 
 // ---------- session ----------
 
-pub fn create_session(conn: &Connection, user_id: i64, ip: &str) -> Result<String> {
+pub fn create_session(conn: &Connection, user_id: i64, ip: &str, remember: bool) -> Result<String> {
+    let ttl = if remember { REMEMBER_TTL_SECS } else { SESSION_TTL_SECS };
     let token = data_encoding::HEXLOWER.encode(&rand32());
     conn.execute(
         "INSERT INTO sessions (id, user_id, expires_at, ip) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![token, user_id, unix_now() + SESSION_TTL_SECS, ip],
+        rusqlite::params![token, user_id, unix_now() + ttl, ip],
     )?;
     // 顺手清理过期 session
     let _ = conn.execute("DELETE FROM sessions WHERE expires_at < ?1", [unix_now()]);
@@ -87,9 +92,11 @@ pub fn current_user(state: &AppState, jar: &CookieJar) -> Option<AuthedUser> {
     state.store.with(|c| Ok(session_user(c, token))).ok().flatten()
 }
 
-pub fn session_cookie(token: &str, secure: bool) -> String {
-    // HttpOnly + SameSite=Lax；TLS 模式加 Secure
-    format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{}", if secure { "; Secure" } else { "" })
+pub fn session_cookie(token: &str, secure: bool, remember: bool) -> String {
+    // HttpOnly + SameSite=Lax；TLS 模式加 Secure。
+    // 记住登录 = 持久 Cookie（Max-Age 与服务端有效期一致）；否则会话 Cookie（无 Max-Age）
+    let max_age = if remember { format!("; Max-Age={REMEMBER_TTL_SECS}") } else { String::new() };
+    format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax{max_age}{}", if secure { "; Secure" } else { "" })
 }
 
 pub fn clear_cookie() -> String {
@@ -224,6 +231,50 @@ mod tests {
 
     fn addr(ip: &str) -> std::net::SocketAddr {
         format!("{ip}:12345").parse().unwrap()
+    }
+
+    #[test]
+    fn remember_cookie_attributes() {
+        let remembered = session_cookie("tok", true, true);
+        assert!(remembered.contains(&format!("Max-Age={REMEMBER_TTL_SECS}")), "{remembered}");
+        assert!(remembered.contains("; Secure"));
+        // 未记住：会话 Cookie，不带 Max-Age；安全属性不变
+        let brief = session_cookie("tok", true, false);
+        assert!(!brief.contains("Max-Age"), "{brief}");
+        for c in [&remembered, &brief] {
+            assert!(c.starts_with("zt_session=tok; Path=/; HttpOnly; SameSite=Lax"), "{c}");
+        }
+        assert!(!session_cookie("tok", false, true).contains("Secure"));
+    }
+
+    #[test]
+    fn session_ttl_follows_remember() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("zt-auth-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(&dir.join("test.db")).unwrap();
+        store
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO users (username, password_hash, role, created_at) VALUES ('u', 'h', 'admin', 0)",
+                    [],
+                )?;
+                let before = unix_now();
+                let long = create_session(c, 1, "1.1.1.1", true)?;
+                let brief = create_session(c, 1, "1.1.1.1", false)?;
+                let expires = |t: &str| -> Result<i64> {
+                    Ok(c.query_row("SELECT expires_at FROM sessions WHERE id = ?1", [t], |r| r.get(0))?)
+                };
+                // now() 在取值与会话写入之间可能跨秒，允许 1 秒误差
+                assert!((REMEMBER_TTL_SECS..=REMEMBER_TTL_SECS + 1).contains(&(expires(&long)? - before)));
+                assert!((SESSION_TTL_SECS..=SESSION_TTL_SECS + 1).contains(&(expires(&brief)? - before)));
+                // 两种会话都能通过常规校验
+                assert!(session_user(c, &long).is_some());
+                assert!(session_user(c, &brief).is_some());
+                Ok(())
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

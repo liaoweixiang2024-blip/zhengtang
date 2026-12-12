@@ -6,15 +6,19 @@
 //! - check 用「禁跟随重定向取 302 Location」的技巧解析最新 tag——
 //!   不依赖 api.github.com（国内直连不通），镜像直接 200 回源时返回 None，
 //!   前端转「手动输入版本号更新」
-//! - 替换：拷贝到当前二进制同目录 .new 再 rename（同分区原子；正在运行的
+//! - 下载在独立后台任务里跑，与请求生命周期解耦：关页面、反代读超时都
+//!   不会中断下载；请求只负责触发，进度与结果由前端轮询 status
+//! - 更新锁由 RAII 在任务退出时释放（含 panic 展开）——不能在请求 handler
+//!   里置位/复位：客户端一断开 handler 就被丢弃，锁永远不复位
+//! - 替换：拷贝到当前二进制同目录 .staged 再 rename（同分区原子；正在运行的
 //!   旧 inode 不受影响，Linux/macOS 均可）
-//! - exec 自身热切换：PID 不变、systemd 无感知、HTTP 闪断 <2s；
-//!   延时 1.5s 执行，给 HTTP 响应留写出时间
+//! - exec 自身热切换：PID 不变、systemd 无感知、HTTP 闪断 <2s
 //! - tar 解包只取文件名为 zhengtang-server 的条目读进内存，不按包内路径
 //!   落盘——无路径穿越面
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -22,6 +26,113 @@ use sha2::{Digest, Sha256};
 use crate::state::AppState;
 
 pub static UPDATING: AtomicBool = AtomicBool::new(false);
+/// 进行中任务的目标版本与阶段描述（如「镜像 gh-proxy.com：下载中 42%」），前端轮询展示
+static RUN: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// 最近一次未走到热切换的结果；成功即 exec，静态变量随旧进程镜像一起消失
+static LAST: Mutex<Option<LastRun>> = Mutex::new(None);
+
+#[derive(Clone, serde::Serialize)]
+pub struct LastRun {
+    pub version: String,
+    pub error: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct UpdateStatus {
+    pub updating: bool,
+    /// 进行中任务的目标版本
+    pub version: Option<String>,
+    pub stage: Option<String>,
+    pub last: Option<LastRun>,
+}
+
+pub fn status() -> UpdateStatus {
+    let run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
+    let last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    UpdateStatus {
+        updating: UPDATING.load(Ordering::Relaxed),
+        version: run.as_ref().map(|(v, _)| v.clone()),
+        stage: run.as_ref().map(|(_, s)| s.clone()),
+        last: last.clone(),
+    }
+}
+
+/// 占用更新锁；已有任务在跑则返回 false。
+fn begin(version: &str) -> bool {
+    if UPDATING.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    *RUN.lock().unwrap_or_else(PoisonError::into_inner) = Some((version.to_string(), "开始下载".into()));
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    true
+}
+
+fn set_stage(stage: impl Into<String>) {
+    let mut run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, s)) = run.as_mut() {
+        *s = stage.into();
+    }
+}
+
+/// 任务退出（含 panic 展开）即释放更新锁。
+struct ReleaseOnDrop;
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        *RUN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        UPDATING.store(false, Ordering::Relaxed);
+    }
+}
+
+/// 执行一次更新直到热切换或失败。须在独立 tokio 任务里调用（见模块文档）。
+pub async fn run(state: Arc<AppState>, version: String) {
+    let _guard = ReleaseOnDrop;
+    let error = match download(&state, &version).await {
+        Ok(path) => {
+            set_stage("下载校验完成，准备热切换");
+            // 成功时 exec 替换进程镜像，本 future 不会被再次轮询
+            match tokio::task::spawn_blocking(move || replace_and_exec(&path)).await {
+                Ok(Err(e)) => Some(format!("热切换失败：{e}")),
+                Ok(Ok(())) => Some("热切换未生效（当前平台不支持）".to_string()),
+                Err(e) => Some(format!("热切换任务异常：{e}")),
+            }
+        }
+        Err(e) => Some(e),
+    };
+    if let Some(e) = &error {
+        tracing::warn!(version, error = %e, "在线更新未完成，旧版本继续运行");
+    }
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) =
+        error.map(|error| LastRun { version, error });
+}
+
+/// 请求前置校验：平台 + 版本号格式。返回下载用的 target triple。
+pub fn check_request(version: &str) -> Result<&'static str, String> {
+    let target = build_target().ok_or_else(|| "当前平台不支持在线更新（请用安装脚本升级）".to_string())?;
+    if !valid_version(version) {
+        return Err("版本号格式应为 vX.Y.Z（如 v0.3.9）".into());
+    }
+    Ok(target)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum StartError {
+    /// 平台不支持 / 版本号格式不合法
+    Invalid(String),
+    /// 已有更新在进行
+    Busy,
+}
+
+/// 触发一次更新；校验失败或已有任务在跑时不占锁。
+/// 通过后由后台任务执行，调用方立即返回。
+pub fn start(state: &Arc<AppState>, version: &str) -> Result<(), StartError> {
+    check_request(version).map_err(StartError::Invalid)?;
+    if !begin(version) {
+        return Err(StartError::Busy);
+    }
+    tokio::spawn(run(state.clone(), version.to_string()));
+    Ok(())
+}
 
 pub const DEFAULT_BASE: &str = "https://github.com/liaoweixiang2024-blip/zhengtang/releases";
 
@@ -29,11 +140,35 @@ pub const DEFAULT_BASE: &str = "https://github.com/liaoweixiang2024-blip/zhengta
 /// 拼接形式 {镜像前缀}/{官方完整 releases 地址}。
 /// sha256 校验文件与包同源拉取——镜像属第三方，理论上可同时篡改两者；
 /// 仅在官方源失败后才触达镜像，自托管面板接受该取舍。
+/// 各镜像可用性轮换（实测 ghfast 与 gh-proxy 轮流超时），故并列两个候选。
 const MIRROR_PREFIXES: &[&str] = &["https://ghfast.top/", "https://gh-proxy.com/"];
-/// 官方源短超时：快速判死切镜像，避免前端更新请求长时间挂着无响应。
+/// 单源总时限（包 + sha256 合计）：官方源快速判死切镜像，镜像放宽。
 const OFFICIAL_TIMEOUT_SECS: u64 = 45;
-/// 镜像源超时（2MB 级安装包，90s 已远超正常带宽所需）。
 const MIRROR_TIMEOUT_SECS: u64 = 90;
+/// 连接时限（含 TLS 握手）：国内到 GitHub 及各镜像 TCP 连接仅几毫秒，但握手实测 2~16s，
+/// 给短了会把能用的源误判成死的；只在源整体无响应时才判死。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// 安装包体积上限（实际 2-5MB）；Content-Length 来自镜像，不可信，防其声明超大长度撑爆内存
+const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// 阶段展示用的源名称：官方源 / 镜像 gh-proxy.com / 更新源 example.com
+fn source_label(base: &str) -> String {
+    if base == DEFAULT_BASE {
+        return "官方源".into();
+    }
+    let host = base.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or(base);
+    if base.ends_with(DEFAULT_BASE) { format!("镜像 {host}") } else { format!("更新源 {host}") }
+}
+
+/// reqwest 错误的可读摘要（去掉冗长的镜像 URL）
+fn brief(e: reqwest::Error) -> String {
+    match (e.is_timeout(), e.is_connect()) {
+        (true, true) => "连接超时".into(),
+        (true, false) => "超时".into(),
+        (false, true) => "连接失败".into(),
+        _ => e.without_url().to_string(),
+    }
+}
 
 /// 本机构建 target triple（与 CI release 产物命名一致；非 release 目标不支持）
 pub fn build_target() -> Option<&'static str> {
@@ -62,7 +197,9 @@ pub async fn latest_version(base: &str, target: &str) -> Option<String> {
     let url = format!("{base}/latest/download/zhengtang-server-{target}.tar.gz");
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
+        // 只取响应头，但握手本身可达十几秒：时限必须覆盖握手，否则国内永远"探测不到"
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(25))
         .build()
         .ok()?;
     let resp = client.get(&url).send().await.ok()?;
@@ -104,6 +241,60 @@ mod tests {
     }
 
     #[test]
+    fn source_label_shape() {
+        assert_eq!(source_label(DEFAULT_BASE), "官方源");
+        assert_eq!(source_label("https://gh-proxy.com/https://github.com/liaoweixiang2024-blip/zhengtang/releases"), "镜像 gh-proxy.com");
+        assert_eq!(source_label("https://example.com/releases"), "更新源 example.com");
+    }
+
+    async fn wait_idle() {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while status().updating {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("更新任务未在预期时间内结束");
+    }
+
+    /// 更新在独立任务里跑，失败后必须释放锁并留下结果——
+    /// 否则面板会永久卡在「已有一次更新在进行中」
+    #[tokio::test]
+    async fn run_releases_lock_and_reports_failure() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("zt-update-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(crate::store::Store::open(&dir.join("test.db")).unwrap());
+        let state = Arc::new(AppState::new(store, dir.clone(), 3).unwrap());
+        let mut s = state.settings();
+        s.update_base = "https://127.0.0.1:9/releases".into(); // 本机无此服务：连接被拒
+        state.set_settings(&s);
+
+        // 平台无关的核心路径：占锁 → run 失败 → 锁释放且留下结果
+        assert!(begin("v9.9.9"));
+        assert!(!begin("v9.9.9"));
+        run(state.clone(), "v9.9.9".into()).await;
+        let done = status();
+        assert!(!done.updating && done.version.is_none());
+        let last = done.last.unwrap();
+        assert_eq!(last.version, "v9.9.9");
+        assert!(!last.error.is_empty());
+        // 发布目标平台：走完整入口 start，后台任务自行跑完并释放锁
+        if build_target().is_some() {
+            assert!(start(&state, "v9.9.9").is_ok());
+            assert_eq!(status().version.as_deref(), Some("v9.9.9"));
+            assert_eq!(start(&state, "v9.9.9").unwrap_err(), StartError::Busy);
+            wait_idle().await;
+            assert!(!status().updating);
+        }
+        // 非法版本号：直接报错，不占锁
+        assert!(matches!(start(&state, "not-a-version"), Err(StartError::Invalid(_))));
+        assert!(!status().updating);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn target_triple_present() {
         // 发布目标是 musl-linux 与 macOS；CI 的 test job 跑在 linux-gnu（开发口径）
         // ——按设计返回 None（不支持在线更新，避免下载错包），两边都验证到
@@ -131,16 +322,11 @@ mod tests {
 }
 
 /// 下载 + sha256 校验 + 解包，返回暂存的二进制路径（data_dir/update/…）。
-/// 不做替换——把替换与 exec 留给调用方在响应写出之后执行。
 ///
 /// 源选择：settings.update_base 显式配置时只用该源（用户选择，不自动兜底）；
-/// 未配置时官方源短超时快速判死，失败自动依次切镜像——避免国内直连
-/// GitHub 把更新请求挂满整个超时窗口、前端长时间"卡住"。
-pub async fn download(state: &AppState, version: &str) -> Result<PathBuf, String> {
-    let target = build_target().ok_or_else(|| "当前平台不支持在线更新（请用安装脚本升级）".to_string())?;
-    if !valid_version(version) {
-        return Err("版本号格式应为 vX.Y.Z（如 v0.2.3）".into());
-    }
+/// 未配置时官方源短超时快速判死，失败自动依次切镜像。
+async fn download(state: &AppState, version: &str) -> Result<PathBuf, String> {
+    let target = check_request(version)?;
     let file = format!("zhengtang-server-{target}.tar.gz");
 
     let explicit = state.settings().update_base;
@@ -154,25 +340,19 @@ pub async fn download(state: &AppState, version: &str) -> Result<PathBuf, String
         return fetch_package(&base, version, &file, MIRROR_TIMEOUT_SECS, &state.data_dir).await;
     }
 
-    let mut last_err = String::new();
-    match fetch_package(DEFAULT_BASE, version, &file, OFFICIAL_TIMEOUT_SECS, &state.data_dir).await {
-        Ok(p) => return Ok(p),
-        Err(e) => {
-            tracing::warn!("官方源下载失败，自动切换镜像重试：{e}");
-            last_err = format!("官方：{e}");
-        }
-    }
-    for prefix in MIRROR_PREFIXES {
-        let base = format!("{prefix}{}", DEFAULT_BASE.trim_end_matches('/'));
-        match fetch_package(&base, version, &file, MIRROR_TIMEOUT_SECS, &state.data_dir).await {
+    let mut errors = Vec::new();
+    let official = DEFAULT_BASE.to_string();
+    let mirrors = MIRROR_PREFIXES.iter().map(|p| (format!("{p}{}", DEFAULT_BASE.trim_end_matches('/')), MIRROR_TIMEOUT_SECS));
+    for (base, timeout) in std::iter::once((official, OFFICIAL_TIMEOUT_SECS)).chain(mirrors) {
+        match fetch_package(&base, version, &file, timeout, &state.data_dir).await {
             Ok(p) => return Ok(p),
             Err(e) => {
-                tracing::warn!("镜像 {base} 下载失败：{e}");
-                last_err = format!("{last_err}；镜像 {base}：{e}");
+                tracing::warn!("更新源下载失败，尝试下一源：{e}");
+                errors.push(e);
             }
         }
     }
-    Err(format!("所有源均下载失败。{last_err}"))
+    Err(format!("所有源均下载失败。{}", errors.join("；")))
 }
 
 /// 从单个源下载安装包 + sha256 同源校验 + 解包暂存（返回暂存二进制路径）。
@@ -183,37 +363,67 @@ async fn fetch_package(
     timeout_secs: u64,
     data_dir: &Path,
 ) -> Result<PathBuf, String> {
-    let url = format!("{base}/download/{version}/{file}");
+    let label = source_label(base);
+    // 包与 sha256 合计共用一个截止时间
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|_| "构建 HTTP 客户端失败".to_string())?;
-    let resp = client
-        .get(&url)
-        .send()
+    let timed_out = |_| format!("{label}：下载超时（{timeout_secs}s 内未完成，源不可达或过慢）");
+
+    let url = format!("{base}/download/{version}/{file}");
+    set_stage(format!("{label}：连接中"));
+    let resp = tokio::time::timeout_at(deadline, client.get(&url).send())
         .await
-        .map_err(|e| format!("下载失败：{e}"))?;
-    let resp = resp.error_for_status().map_err(|e| format!("下载失败：{e}"))?;
-    let bytes = resp.bytes().await.map_err(|e| format!("下载中断：{e}"))?;
+        .map_err(timed_out)?
+        .map_err(|e| format!("{label}：下载失败（{}）", brief(e)))?;
+    let resp = resp.error_for_status().map_err(|e| format!("{label}：下载失败（{e}）"))?;
+    let total = resp.content_length();
+    if total.is_some_and(|t| t as usize > MAX_PACKAGE_BYTES) {
+        return Err(format!("{label}：安装包体积异常（超过 64MB），已中止").into());
+    }
+    let mut resp = resp;
+    let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
+    let mut shown = String::new();
+    while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
+        .await
+        .map_err(timed_out)?
+        .map_err(|e| format!("{label}：下载中断（{}）", brief(e)))?
+    {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > MAX_PACKAGE_BYTES {
+            return Err(format!("{label}：安装包体积异常（超过 64MB），已中止").into());
+        }
+        let stage = match total {
+            Some(t) if t > 0 => format!("{label}：下载中 {}%", bytes.len() * 100 / t as usize),
+            _ => format!("{label}：下载中 {:.1} MB", bytes.len() as f64 / 1048576.0),
+        };
+        if stage != shown {
+            shown = stage.clone();
+            set_stage(stage);
+        }
+    }
 
     // sha256 校验（.sha256 与包同源下载，防传输损坏/半包）
-    let sha_url = format!("{url}.sha256");
-    let sha_resp = client
-        .get(&sha_url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|_| "sha256 校验文件下载失败".to_string())?;
-    let sha_text = sha_resp.text().await.map_err(|_| "sha256 校验文件下载失败".to_string())?;
+    set_stage(format!("{label}：校验 sha256"));
+    let sha_text = tokio::time::timeout_at(deadline, async {
+        let r = client.get(format!("{url}.sha256")).send().await?;
+        r.error_for_status()?.text().await
+    })
+    .await
+    .map_err(timed_out)?
+    .map_err(|_| format!("{label}：sha256 校验文件下载失败"))?;
     let expect = sha_text
         .split_whitespace()
         .next()
-        .ok_or("sha256 文件为空")?
+        .ok_or_else(|| format!("{label}：sha256 文件为空"))?
         .to_string();
     let got = data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes));
     if !expect.eq_ignore_ascii_case(&got) {
-        return Err("sha256 校验失败（下载不完整或源不可信，已中止）".into());
+        return Err(format!("{label}：sha256 校验失败（下载不完整或源不可信，已中止）"));
     }
+    set_stage(format!("{label}：解包"));
 
     // 解包：只认文件名为 zhengtang-server 的条目（无穿越面）
     let decoder = flate2::read::GzDecoder::new(&bytes[..]);
